@@ -1,5 +1,40 @@
 # Changelog
 
+## Unreleased (2026-12-20): performance
+
+CPU-side work only; no change to what is drawn. Not measured on a console yet, so each item is an A/B candidate.
+
+Verified: both edited translation units type-check on the host with the real `deko3d.h` (v0.5.0, the version the
+backend targets) and the real fmt/xxHash/spdlog/tomlplusplus — `g++ -fsyntax-only -std=c++23` of
+`sdk/src/x360/deko/geometria.cpp`, and of `app/src/deko/fc3dk_gpu.cpp` with `-DFC3DK_DEKO3D=1
+-DFC3DK_DEPURACION=0`. That is a type check only (no code generation, no link, no run), on GCC 12 instead of the
+devkitA64 compiler. See the PR for what a full NRO build still needs.
+
+- **The vblank thread stopped waking up 1000 times a second** (`fc3_dk_vblank_sleep_exact`, new, on by default,
+  `app/src/deko/fc3dk_gpu.cpp`). It used to sleep in 1 ms steps and fire the vblank from the step it landed on, so it
+  woke the console ~1000 times a second and delivered every vblank up to 1 ms late. It now sleeps until the exact next
+  vblank. The thread runs above the guest threads (0x2C against their 0x3B), so those wake-ups were preempting the
+  game. Same fix as the native renderer's `fc3_vblank_sleep_exact`. `false` restores the 1 ms steps.
+- **The ring thread backs off while the game has nothing to draw** (`app/src/deko/fc3dk_gpu.cpp`). Its wait for new
+  commands had a flat 4 ms timeout, so it woke ~250 times a second while the console was idle; it also runs above the
+  guest threads. The timeout now doubles (4 ms to 64 ms) while there is nothing new and returns to 4 ms on the next
+  batch. The game signals every `CP_RB_WPTR` it writes, so this only affects the idle path.
+- **The geometry store's table is bounded** (`kMaxEntradas`, 65536, `sdk/include/rex/x360/deko/geometria.h`). It held one
+  entry per distinct range ever seen and grew for the whole session, so lookups walked a longer chain of nodes and the
+  sweep that drops one-off ranges walked all of it. Past the bound a range is not remembered and goes to the ring as a
+  first sighting, exactly as before the store existed.
+- **The geometry sweep stays on its 128-frame cadence, but its cost is now bounded**: `Barrer` walks the whole table and
+  clears the 8192-entry direct-mapped cache in front of it, and both grew with every range the game had ever touched.
+  They are capped at `kMaxEntradas` (65536) from now on.
+- **`Desalojar` reuses its candidate vector** instead of allocating and freeing one per call, on every admission that
+  finds no room in the store.
+- **`fc3_gpu_boost = true` in the shipped `fc3.toml`** (was `false`). The player's file overrode the build's own default
+  and left the handheld GPU at the 307.2 MHz stock clock instead of the official 460.8 MHz profile the port asks for
+  (`app/src/cpu/fc3_gpu_boost.cpp`). With sys-clk/Horizon OC the override wins either way; without one this is +50 % GPU.
+- **`app/fc3_switch.toml` added**: `app/CMakeLists.txt` reads it (`file(READ)`, a fatal error when it is missing) and
+  `src/fc3_app.h` writes it next to the NRO as the player's default `fc3.toml`. It was absent, so the Switch build could
+  not be configured from a fresh checkout.
+
 ## v1.2 (2026-12-01)
 
 - **Performance:** new `fc3_dk_frame_batch` (on in the release TOML) skips repeated ring-thread preparation for draws

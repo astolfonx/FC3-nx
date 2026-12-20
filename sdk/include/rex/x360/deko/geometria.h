@@ -71,7 +71,7 @@ class AlmacenGeometria {
     uint64_t bytes_admitidos = 0;
     uint64_t cambios = 0;           // ranges whose content changed
     uint64_t volatiles = 0;         // lookups sent to the ring unhashed (changing data)
-    uint64_t sin_sitio = 0;         // admissions that did not fit even after evicting
+    uint64_t sin_sitio = 0;         // ranges not kept: no room after evicting, or the table is at kMaxEntradas
     uint64_t desalojos = 0;         // blocks evicted to make room
     uint64_t colisiones = 0;        // two ranges on one key (the old one is dropped)
     uint64_t muestreos = 0;         // checks by sample (one phase of the lines)
@@ -169,11 +169,25 @@ class AlmacenGeometria {
   };
   std::deque<Pendiente> pendientes_;
   std::unordered_map<uint64_t, Entrada> tabla_;
+  // Desalojar's candidates, reused: it runs every time the store has no room, and a fresh vector per call was a
+  // malloc plus a free inside the ring thread's draw loop. Pointers into tabla_, which this object never rehashes
+  // while it lives (tabla_.reserve(kMaxEntradas) and the size bound below keep the bucket count fixed), so they stay
+  // valid; entries added later do not move the ones already there either (node-based).
+  std::vector<std::pair<uint64_t, Entrada*>> candidatas_;
   struct Rapida {
     uint64_t clave = 0;
     Entrada* entrada = nullptr;
   };
   static constexpr size_t kRapidas = 8192;
+  /*
+   * The table is bounded. It holds one entry per distinct range seen, and a range seen once (a particle buffer at a
+   * new address every frame) stays in it. Without a bound the map grew for the whole session: every lookup walked a
+   * longer chain of nodes (the direct-mapped cache in front of it, kRapidas, kept colliding) and the sweep that drops
+   * one-off ranges had to walk all of it. Past the bound a new range is simply not remembered: it goes to the ring
+   * exactly like a first sighting, which is what happened before the store existed. A range refused by the bound
+   * counts as sin_sitio, so the report in destinos.cpp shows it.
+   */
+  static constexpr size_t kMaxEntradas = 1u << 16;
   std::array<Rapida, kRapidas> rapida_{};
   uint64_t epoca_ = 1;
   uint64_t fotograma_ = 1;

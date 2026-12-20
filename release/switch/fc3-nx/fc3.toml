@@ -52,7 +52,10 @@ input_joycon_sideways = true
 readback_resolve = "some"
 input_autopress = ""
 switch_profile_report = false
-fc3_gpu_boost = false
+# 2026-12-20: was false, which left the handheld GPU at the 307.2 MHz stock clock and threw away the official
+# 460.8 MHz profile the port asks for (app/src/cpu/fc3_gpu_boost.cpp; the compiled-in default is already true, the
+# player's file overrode it). With sys-clk/Horizon OC the override wins anyway; without one this is +50 % GPU.
+fc3_gpu_boost = true
 guest_thread_host_stack_mb = 4
 gamma_render_target_as_unorm16 = false
 log_to_file = false

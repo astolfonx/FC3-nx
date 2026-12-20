@@ -99,6 +99,15 @@ REXCVAR_DEFINE_INT32(fc3_dk_sesgo_pitch, 960, "fc3 enhancements",
                      "game sets none (960 = previous behaviour, 8192 = none of FC3's 1280 passes)")
     .range(64, 8192)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// fc3_dk_vblank_sleep_exact (2026-12-20): the vblank thread sleeps until the exact next vblank instead of waking up
+// every 1 ms. The flat 1 ms step cost 1000 wake-ups a second on a console whose game thread sits at ~100 % of a core
+// (the README's "the game thread showed ~100 % of a core whatever the frame rate"), and it delivered every vblank up
+// to 1 ms late, which the game's flip wait pays as jitter. This is the deko3d build's copy of the native renderer's
+// fc3_vblank_sleep_exact (app/src/me/me_native_system.cpp), which measured the same problem. false = the old 1 ms
+// steps, for an A/B.
+REXCVAR_DEFINE_BOOL(fc3_dk_vblank_sleep_exact, true, "fc3 enhancements",
+                    "deko3d: the vblank thread sleeps until the exact next vblank instead of 1 ms steps")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // The renderer's sampled change checks of geometry and textures stay at the SDK's defaults (sampled). Full fingerprints
 // were tried against the streaks (which were the vertex index and the computed-index fetches, not stale vertices):
 // they hashed 14-20 MB of vertices a frame and the ring thread went from 9 % to 40 % of a core.
@@ -579,7 +588,15 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
         Interrupt(0, 2);
         next += interval;
       }
-      rex::thread::Sleep(std::chrono::milliseconds(1));
+      if (REXCVAR_GET(fc3_dk_vblank_sleep_exact)) {
+        // Sleep to the next vblank instead of waking up 1000 times a second (60 of them useful). Clamped as the
+        // native renderer's: a wait over 50 ms would not notice a pause, and a negative one (a late wake) would not
+        // sleep at all. The catch-up loop above still fires any vblank this wake misses.
+        const auto wait = std::chrono::duration_cast<std::chrono::microseconds>(next - Clock::now());
+        rex::thread::Sleep(std::clamp(wait, std::chrono::microseconds(200), std::chrono::microseconds(50000)));
+      } else {
+        rex::thread::Sleep(std::chrono::milliseconds(1));
+      }
     }
     return 0;
   }
@@ -587,10 +604,16 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
   int RingLoop() {
     uint32_t read = 0;
     uint32_t generation = 0;
+    // Idle fallback of the wait below. The game signals every CP_RB_WPTR it writes (WriteMmioRegister), so the
+    // timeout only covers a pointer that arrived some other way and the ring's re-initialization. With a flat 4 ms
+    // the thread woke 250 times a second while the console had nothing to draw, and it runs above the guest threads
+    // (0x2C against 0x3B), so each wake preempted the game. Back off while there is nothing new, and start again at
+    // 4 ms as soon as a batch is read.
+    auto espera = std::chrono::milliseconds(4);
     while (active_.load(std::memory_order_acquire)) {
       {
         std::unique_lock<std::mutex> lock(ring_mutex_);
-        ring_cv_.wait_for(lock, std::chrono::milliseconds(4), [&] {
+        ring_cv_.wait_for(lock, espera, [&] {
           return !active_.load(std::memory_order_acquire) ||
                  write_pointer_.load(std::memory_order_acquire) != read ||
                  ring_generation_.load(std::memory_order_acquire) != generation;
@@ -612,8 +635,10 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
       }
       const uint32_t written = write_pointer_.load(std::memory_order_acquire) & (words - 1);
       if (written == read) {
+        espera = std::min(espera * 2, std::chrono::milliseconds(64));
         continue;
       }
+      espera = std::chrono::milliseconds(4);
       Reader reader;
       reader.base = memory_->TranslatePhysical(base);
       reader.mask = words - 1;
