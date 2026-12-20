@@ -104,7 +104,7 @@ void AlmacenGeometria::Crear(Nucleo& nucleo, uint32_t mb, bool muestreo) {
   cpu_ = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(bloque_));
   gpu_ = dkMemBlockGetGpuAddr(bloque_);
   libres_.assign(1, {0u, uint32_t(bytes_total_)});
-  tabla_.reserve(1u << 15);
+  tabla_.reserve(kMaxEntradas);
 }
 
 void AlmacenGeometria::Destruir() {
@@ -118,6 +118,7 @@ void AlmacenGeometria::Destruir() {
   rapida_.fill({});
   libres_.clear();
   pendientes_.clear();
+  candidatas_.clear();
   bytes_usados_ = 0;
 }
 
@@ -166,7 +167,15 @@ void AlmacenGeometria::NuevoTrabajo(uint64_t trabajo_abierto) {
 void AlmacenGeometria::NuevoFotograma(uint64_t fotograma) {
   fotograma_ = fotograma;
   ++epoca_;
-  if (activo() && fotograma_ - barrido_ >= 128) {
+  if (!activo()) {
+    return;
+  }
+  // Same 128-frame cadence as before. The walk (Barrer) and the direct-mapped cache it clears are unchanged in
+  // cost per entry, but the table is now bounded (kMaxEntradas), so both are bounded for the whole session instead of
+  // growing with every range the game ever touched. It is deliberately not run more often to make room when the table
+  // is full: Barrer only drops entries without a block, so at the bound it would usually free nothing and would run
+  // every frame.
+  if (fotograma_ - barrido_ >= 128) {
     barrido_ = fotograma_;
     Barrer();
   }
@@ -190,9 +199,20 @@ AlmacenGeometria::Resultado AlmacenGeometria::Consultar(const uint8_t* datos, ui
   if (rapida.entrada && rapida.clave == clave) {
     encontrada = rapida.entrada;
   } else {
-    auto [it, insertada] = tabla_.try_emplace(clave);
-    encontrada = &it->second;
-    nueva = insertada;
+    auto it = tabla_.find(clave);
+    if (it != tabla_.end()) {
+      encontrada = &it->second;
+    } else {
+      // Bounded (kMaxEntradas): a new range past the bound is not remembered. It goes to the ring as a first
+      // sighting, so nothing is drawn differently; only the reuse of that range is lost.
+      if (tabla_.size() >= kMaxEntradas) {
+        ++estadisticas_.sin_sitio;
+        return {};
+      }
+      auto [it2, insertada] = tabla_.try_emplace(clave);
+      encontrada = &it2->second;
+      nueva = insertada;
+    }
     rapida = {clave, encontrada};
   }
   Entrada& e = *encontrada;
@@ -378,18 +398,19 @@ void AlmacenGeometria::SoltarBloque(Entrada& e) {
 
 void AlmacenGeometria::Desalojar(uint32_t necesarios) {
   // The blocks not used in this frame or the last, oldest first, until an eighth of the store (or what is needed)
-  // is free again: one sort for many admissions.
-  std::vector<std::pair<uint64_t, Entrada*>> candidatas;
+  // is free again: one sort for many admissions. The vector is the object's, not a local: this runs on every
+  // admission that finds no room, and a malloc plus a free per call sat in the ring thread's draw loop.
+  candidatas_.clear();
   for (auto& [clave, e] : tabla_) {
     if (e.tam && e.fotograma + 2 <= fotograma_) {
-      candidatas.emplace_back(e.fotograma, &e);
+      candidatas_.emplace_back(e.fotograma, &e);
     }
   }
-  std::sort(candidatas.begin(), candidatas.end(),
+  std::sort(candidatas_.begin(), candidatas_.end(),
             [](const auto& a, const auto& b) { return a.first < b.first; });
   const uint64_t objetivo = std::max<uint64_t>(necesarios, bytes_total_ / 8);
   uint64_t liberados = 0;
-  for (const auto& [fotograma, e] : candidatas) {
+  for (const auto& [fotograma, e] : candidatas_) {
     if (liberados >= objetivo) {
       break;
     }
