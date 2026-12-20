@@ -4,6 +4,12 @@
 
 CPU-side work only; no change to what is drawn. Not measured on a console yet, so each item is an A/B candidate.
 
+Verified: both edited translation units type-check on the host with the real `deko3d.h` (v0.5.0, the version the
+backend targets) and the real fmt/xxHash/spdlog/tomlplusplus — `g++ -fsyntax-only -std=c++23` of
+`sdk/src/x360/deko/geometria.cpp`, and of `app/src/deko/fc3dk_gpu.cpp` with `-DFC3DK_DEKO3D=1
+-DFC3DK_DEPURACION=0`. That is a type check only (no code generation, no link, no run), on GCC 12 instead of the
+devkitA64 compiler. See the PR for what a full NRO build still needs.
+
 - **The vblank thread stopped waking up 1000 times a second** (`fc3_dk_vblank_sleep_exact`, new, on by default,
   `app/src/deko/fc3dk_gpu.cpp`). It used to sleep in 1 ms steps and fire the vblank from the step it landed on, so it
   woke the console ~1000 times a second and delivered every vblank up to 1 ms late. It now sleeps until the exact next
